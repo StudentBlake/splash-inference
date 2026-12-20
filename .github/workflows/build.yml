@@ -1,0 +1,55 @@
+name: Splash build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-engine:
+    name: Native build & CPU check
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
+      - name: Install the Metal toolchain
+        uses: ./.github/actions/metal-toolchain
+        with:
+          save: true
+      - name: Install Python 3.13
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13
+      - name: Build production and native binaries
+        run: make -j"$(sysctl -n hw.ncpu)" check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+      - name: Run CPU runtime checks
+        run: make check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: splash-engine-build
+          path: build/
+          if-no-files-found: ignore
+
+  build-app:
+    name: Desktop app
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Metal toolchain
+        uses: ./.github/actions/metal-toolchain
+      - name: Build and test desktop app
+        run: make check-app
+      - name: Upload app artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: splash-app-build
+          path: build/
+          if-no-files-found: ignore
