@@ -1,35 +1,50 @@
-name: Splash build
+name: Splash CLI Build
 
 on:
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
+  group: cli-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  build-engine:
-    name: Native build
+  build-cli:
+    name: Build standalone Splash CLI
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
+
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
         with:
           save: true
+
       - name: Install Python 3.13
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13
-      - name: Build production and native binaries
+
+      # check-native-build compiles build/splash and build/splash.metallib (no slow CPU test runs)
+      - name: Compile Splash and Metal kernels
         run: make -j"$(sysctl -n hw.ncpu)" check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-      - name: Upload build artifacts
-        if: always()
+
+      # Package into the CLI structure
+      - name: Package CLI tarball
+        run: |
+          mkdir -p dist/splash-cli/bin dist/splash-cli/lib
+          cp build/splash dist/splash-cli/bin/
+          cp build/splash.metallib dist/splash-cli/bin/
+          # Include tools / scripts if needed for serve
+          if [ -d "tools" ]; then cp -r tools dist/splash-cli/; fi
+          tar -czf splash-darwin-arm64.tar.gz -C dist/splash-cli .
+
+      - name: Upload CLI Package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: splash-engine-build
-          path: build/
-          if-no-files-found: ignore
+          name: splash-cli-arm64
+          path: splash-darwin-arm64.tar.gz
+          if-no-files-found: error
