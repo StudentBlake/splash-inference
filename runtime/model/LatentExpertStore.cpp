@@ -7,8 +7,6 @@
 #include <arm_neon.h>
 #endif
 
-#include <sys/sysctl.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -44,12 +42,9 @@ static_assert(kGgufExpertBlocks % kPartsPerMatrix == 0u &&
               LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
               LATENT_W1_CODES_BYTES == kGgufExpertBlocks * 16u &&
               LATENT_W2_CODES_BYTES == kGgufExpertBlocks * 16u);
-
-uint64_t hostPhysicalMemoryBytes() noexcept {
-  uint64_t bytes = 0;
-  size_t size = sizeof(bytes);
-  return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 && size == sizeof(bytes) ? bytes : 0;
-}
+// Headroom demanded above the OS file-cache floor before opt-in decode reads
+// use cached file handles (one worst-case 8-lane decode round).
+constexpr uint64_t kDecodeFileCacheHeadroomBytes = uint64_t{LATENT_ROUTES} * 8u * LATENT_EXPERT_SLOT_STRIDE;
 
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
@@ -332,46 +327,44 @@ struct LatentExpertStore::Impl final {
   Impl(metal::MetalBackend &b, std::vector<std::vector<PlannedSource>> plannedLayers,
        std::shared_ptr<const void> owner, std::shared_ptr<SsdReaders> ssdReaders,
        std::function<void()> sourceCheck, uint32_t prefillLayerCount, uint32_t aheadMinRows,
-       uint32_t aheadMinDistinct, ChunkPlan p)
+       uint32_t aheadMinDistinct, bool fileCache, ChunkPlan p)
       : backend(b), sourcesOwner(std::move(owner)), readers(std::move(ssdReaders)),
         checkSources(std::move(sourceCheck)), layers(std::move(plannedLayers)),
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
         prefillAheadMinRows(aheadMinRows), prefillAheadMinDistinct(aheadMinDistinct), plan(std::move(p)),
         recycler(plan.floorSlots), owners(plan.floorSlots) {
     resetPredictions();
-    // On 48+ GiB Macs, reopen underlying weight files with OS page cache enabled
-    // for decode misses, gated by Splash's CachedSpans pressure/room policy so
-    // smaller Macs (24/36 GiB) or memory-pressured hosts stay on F_NOCACHE and
-    // invalidate cached pages cleanly without triggering RAM compression.
-    const TableFileCache decodeCacheMode =
-        tableFileCacheOf(TableFileCache::Auto, /*planes=*/true, hostPhysicalMemoryBytes());
-    std::map<const WeightSource *, const WeightSource *> reopened;
-    std::vector<CachedSpans::Span> spans;
-    auto cachedFor = [&](const WeightSource *file) -> const WeightSource * {
-      if (!file || decodeCacheMode == TableFileCache::Off) return nullptr;
-      const auto [it, inserted] = reopened.try_emplace(file, nullptr);
-      if (inserted) {
-        if (auto dup = reopenWeightSource(*file, WeightReads::Cached)) {
-          const WeightSource *ptr = cachedSources.emplace_back(std::move(dup)).get();
-          it->second = ptr;
-          if (ptr->bytes() > ptr->dataOffset())
-            spans.push_back({ptr, ptr->dataOffset(), ptr->bytes() - ptr->dataOffset()});
+    if (fileCache) {
+      std::map<const WeightSource *, const WeightSource *> reopened;
+      std::vector<CachedSpans::Span> spans;
+      auto cachedFor = [&](const WeightSource *file) -> const WeightSource * {
+        if (!file) return nullptr;
+        const auto [it, inserted] = reopened.try_emplace(file, nullptr);
+        if (inserted) {
+          if (auto dup = reopenWeightSource(*file, WeightReads::Cached)) {
+            const WeightSource *ptr = cachedSources.emplace_back(std::move(dup)).get();
+            it->second = ptr;
+            if (ptr->bytes() > ptr->dataOffset())
+              spans.push_back({ptr, ptr->dataOffset(), ptr->bytes() - ptr->dataOffset()});
+          }
+        }
+        return it->second;
+      };
+      for (auto &layer : layers) {
+        for (auto &src : layer) {
+          if (src.isGguf) {
+            src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
+            src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
+            for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
+          } else if (src.contiguous) {
+            src.cachedContiguousFile = cachedFor(src.raw.w1Codes->file);
+          }
         }
       }
-      return it->second;
-    };
-    for (auto &layer : layers) {
-      for (auto &src : layer) {
-        if (src.isGguf) {
-          src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
-          src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
-          for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
-        } else if (src.contiguous) {
-          src.cachedContiguousFile = cachedFor(src.raw.w1Codes->file);
-        }
-      }
+      if (!spans.empty())
+        cachedSpans = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On,
+                                                    expertCacheSampler(kDecodeFileCacheHeadroomBytes));
     }
-    if (!spans.empty()) cachedSpans = std::make_unique<CachedSpans>(std::move(spans), decodeCacheMode);
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
     slotTables.reserve(numLayers);
@@ -573,7 +566,7 @@ struct LatentExpertStore::Impl final {
   }
 
   void load(uint32_t layer, uint32_t rows, bool isPrefill, const metal::MetalBuffer &routesBuf,
-            const metal::MetalBuffer &tileDescsBuf) {
+            const metal::MetalBuffer &tileDescsBuf, bool groupContinue = false, uint32_t groupRows = 0) {
     const std::lock_guard lock(mutex);
     if (failed) throw std::runtime_error("latent expert store failed: " + failure);
     if (released) throw std::logic_error("latent expert load while store is released");
@@ -586,21 +579,28 @@ struct LatentExpertStore::Impl final {
     }
     pendingAhead = {};
 
-    // Finish matching prefill prefetch or cleanly stop mismatched prefetch.
-    const bool matchingAhead = activeAhead.batch && activeAhead.layer == layer && isPrefill;
+    // Finish matching prefill prefetch or cleanly stop mismatched prefetch,
+    // except on layer-major continuation chunks (groupContinue) where layer+1
+    // read-ahead stays in flight while this layer's remaining chunks run.
+    bool preserveAhead = groupContinue && isPrefill && activeAhead.batch && activeAhead.layer == layer + 1u;
     ExpertMask prefetchedMask{};
-    if (matchingAhead) {
-      for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
+    if (!preserveAhead) {
+      const bool matchingAhead = activeAhead.batch && activeAhead.layer == layer && isPrefill;
+      if (matchingAhead) {
+        for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
+      }
+      retireAheadBatchLocked(matchingAhead);
     }
-    retireAheadBatchLocked(matchingAhead);
 
-    const bool large = isPrefill && rows >= prefillAheadMinRows;
+    const uint32_t effectiveRows = groupRows ? groupRows : rows;
+    const bool large = isPrefill && effectiveRows >= prefillAheadMinRows;
     if (scanned && !large) finishScanLocked();
-    const bool scan = isScan(isPrefill, rows);
+    const bool scan = isScan(isPrefill, effectiveRows);
 
     // Collect distinct routed experts for this layer.
     std::array<uint32_t, LATENT_EXPERTS> counts;
-    if (large) counts.fill(0);
+    const bool trackCounts = large && !groupContinue;
+    if (trackCounts) counts.fill(0);
     ExpertMask needed{};
     if (rows == 1) {
       const auto *r = static_cast<const uint32_t *>(routesBuf.contents());
@@ -618,7 +618,7 @@ struct LatentExpertStore::Impl final {
         const uint32_t e = tile[0];
         if (e >= LATENT_EXPERTS) continue;
         needed[e >> 6] |= (uint64_t{1} << (e & 63u));
-        if (large) counts[e] += tile[2];
+        if (trackCounts) counts[e] += tile[2];
       }
     }
 
@@ -644,6 +644,33 @@ struct LatentExpertStore::Impl final {
           if (prefetchedMask[word] & (uint64_t{1} << bit)) ++prefetchedHits;
         } else {
           missingExperts.push_back(e);
+        }
+      }
+    }
+
+    // Protect in-flight layer+1 read-ahead slots (and earlier chunks' resident
+    // slots of this layer) before Pass 2 claims any slot for a rare miss.
+    if (groupContinue && !missingExperts.empty()) {
+      const uint32_t liveSlots = liveSlotsLocked();
+      if (preserveAhead) {
+        if (liveSlots >= distinctCount + activeAhead.items.size()) {
+          for (const auto &it : activeAhead.items) recycler.touch(it.slot, thisLoad, true);
+        } else {
+          retireAheadBatchLocked(false);
+          preserveAhead = false;
+        }
+      }
+      const uint32_t aheadCount = preserveAhead ? static_cast<uint32_t>(activeAhead.items.size()) : 0u;
+      if (liveSlots >= LATENT_EXPERTS + aheadCount) {
+        const auto &prevMask = previousRoutes[layer];
+        for (uint32_t word = 0; word < prevMask.size(); ++word) {
+          uint64_t bits = prevMask[word] & ~needed[word];
+          while (bits) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+            bits &= (bits - 1);
+            const uint32_t e = word * 64u + bit;
+            if (const auto slot = recycler.find(expertKey(layer, e))) recycler.touch(*slot, thisLoad, true);
+          }
         }
       }
     }
@@ -705,13 +732,17 @@ struct LatentExpertStore::Impl final {
     }
 
     if (large) {
-      previousRoutes[layer] = needed;
-      if (rows > 1) retainScanLocked(layer, counts);
+      if (groupContinue) {
+        for (size_t word = 0; word < needed.size(); ++word) previousRoutes[layer][word] |= needed[word];
+      } else {
+        previousRoutes[layer] = needed;
+        if (rows > 1) retainScanLocked(layer, counts);
+      }
     }
 
     // Plan next-layer background prefetch during long diverse prefill chunks when enough unpinned slots exist.
     const uint32_t liveSlots = liveSlotsLocked();
-    if (large && distinctCount >= prefillAheadMinDistinct &&
+    if (!groupContinue && large && distinctCount >= prefillAheadMinDistinct &&
         layer + 1u < prefillLayers && liveSlots >= distinctCount + LATENT_EXPERTS) {
       const uint32_t nextLayer = layer + 1u;
       std::vector<uint32_t> nextMissing;
@@ -726,7 +757,9 @@ struct LatentExpertStore::Impl final {
           nextMissing.push_back(e);
         }
       }
-      const uint32_t room = liveSlots > distinctCount + nextResident ? liveSlots - distinctCount - nextResident : 0u;
+      const uint32_t reserveCurrent = (groupRows > rows) ? LATENT_EXPERTS : distinctCount;
+      const uint32_t room =
+          liveSlots > reserveCurrent + nextResident ? liveSlots - reserveCurrent - nextResident : 0u;
       const size_t planCount = std::min<size_t>(nextMissing.size(), room);
       std::vector<PendingRead> nextReads;
       nextReads.reserve(planCount);
@@ -891,17 +924,19 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
       buildChunkPlan(static_cast<uint32_t>(planned.size()), options, backend.capabilities().maxBufferLengthBytes);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
-                                 std::move(plan));
+                                 options.fileCache, std::move(plan));
 }
 
 LatentExpertStore::~LatentExpertStore() = default;
 
 void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                                 const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                                const std::function<void()> &beside) const {
+                                const std::function<void()> &beside, bool groupContinue, uint32_t groupRows) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
   const size_t useIdx = isPrefill ? 0 : 1;
-  const metal::HostStepGpu gpu = isScan(isPrefill, rows) ? metal::HostStepGpu::Idle : metal::HostStepGpu::Awake;
+  const uint32_t effectiveRows = groupRows ? groupRows : rows;
+  const metal::HostStepGpu gpu =
+      (!groupContinue && isScan(isPrefill, effectiveRows)) ? metal::HostStepGpu::Idle : metal::HostStepGpu::Awake;
   auto timed = [impl = impl_, useIdx](const metal::HostStepTiming &t) {
     const auto ns = [](double s) { return uint64_t(s * 1e9); };
     const std::lock_guard sl(impl->statsMutex);
@@ -909,7 +944,8 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
     impl->stepTimes[useIdx].work.add(ns(t.workSeconds));
     impl->stepTimes[useIdx].resume.add(ns(t.resumeSeconds));
   };
-  auto then = [impl = impl_] { impl->startAhead(); };
+  std::function<void()> then;
+  if (!groupContinue) then = [impl = impl_] { impl->startAhead(); };
   std::vector<metal::MetalBuffer> writes;
   {
     const std::lock_guard lock(impl_->mutex);
@@ -918,8 +954,8 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
     for (uint32_t c = 0; c < impl_->liveChunkCount; ++c) writes.push_back(impl_->chunks[c]);
   }
   graph.host(
-      [impl = impl_, layer, rows, isPrefill, routes, tileDescs] {
-        impl->load(layer, rows, isPrefill, routes, tileDescs);
+      [impl = impl_, layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows] {
+        impl->load(layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows);
       },
       std::move(timed), gpu, std::move(then), beside, std::move(writes));
 }
@@ -1018,5 +1054,7 @@ ExpertStoreStats LatentExpertStore::stats() const {
 uint64_t LatentExpertStore::readBytes() const noexcept {
   return impl_->totalReadBytes.load(std::memory_order_relaxed);
 }
+
+bool LatentExpertStore::fileCacheEnabled() const noexcept { return impl_->cachedSpans != nullptr; }
 
 } // namespace splash::model

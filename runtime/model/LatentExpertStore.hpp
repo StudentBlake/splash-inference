@@ -59,6 +59,9 @@ struct LatentExpertStoreOptions final {
   // Minimum prefill row count and distinct routed experts before reading all missing experts of layer + 1 ahead.
   uint32_t prefillAheadMinRows = 1024u;
   uint32_t prefillAheadMinDistinct = 416u;
+  // Retain demand reads for small decode steps as reclaimable system file
+  // pages outside memoryBytes. No speculative reads or prefill populate it.
+  bool fileCache = false;
   std::shared_ptr<SsdReaders> readers;
   std::function<void()> checkSources;
 };
@@ -81,7 +84,8 @@ public:
   // ops::LatentExpertStream
   void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-               const std::function<void()> &beside = {}) const override;
+               const std::function<void()> &beside = {}, bool groupContinue = false,
+               uint32_t groupRows = 0) const override;
   [[nodiscard]] metal::MetalBuffer slotTable(uint32_t layer) const override;
   [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const override;
 
@@ -97,6 +101,7 @@ public:
 
   [[nodiscard]] ExpertStoreStats stats() const;
   [[nodiscard]] uint64_t readBytes() const noexcept;
+  [[nodiscard]] bool fileCacheEnabled() const noexcept;
 
 private:
   struct Impl;
