@@ -181,6 +181,13 @@ struct ResidentDecoder::Sequence final {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
   }
 
+  // Only the first draw may open a block. It runs on the host before
+  // any draft rows, so the GPU always sees the post-opening mask.
+  bool canOpenThinking() const {
+    return !generated && !thinking && budget && budget->tokens && budget->start.size() == 1 &&
+           budget->start.front() == kThink;
+  }
+
   uint32_t allowMask() const {
     uint32_t m = TEXT_ALLOW_MASKED;
     if (!ignoreEos) m |= TEXT_ALLOW_END;
@@ -302,7 +309,13 @@ struct ResidentDecoder::Sequence final {
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || stopsThinking(token)) thinking = false;
+    if (token == kThink && canOpenThinking()) {
+      // The cutoff uses output positions, but the opening spends no budget.
+      thinking = true;
+      if (budget->tokens < limit) ++budget->tokens;
+    } else if (stopsThinking(token)) {
+      thinking = false;
+    }
     if (hasPenalties()) ++counts[token];
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
@@ -316,7 +329,7 @@ struct ResidentDecoder::Sequence final {
 
   bool tokenAllowed(uint32_t id) const {
     if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
-        !(tools && !thinking && (id == kCall || id == kArgs)))
+        !(id == kThink && canOpenThinking()) && !(tools && !thinking && (id == kCall || id == kArgs)))
       return false;
     return !constrained || (mask[id / 32] & (1u << (id % 32)));
   }
@@ -558,12 +571,14 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool q
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory)
+                                 std::optional<std::filesystem::path> draftDirectory,
+                                 metal::AllocationAdmission admit)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
+      admit_(std::move(admit)),
       model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
@@ -579,12 +594,20 @@ uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
   if (extent || allocated_ || form != kv::PageForm::Full) throw std::logic_error("invalid target extent");
+  if (model_.kvHistoryReleased()) {
+    try {
+      model_.restoreKvHistory(admit_);
+    } catch (const metal::MetalAllocationError &error) {
+      return error.failure();
+    }
+  }
   allocated_ = true;
   return {};
 }
 
 void ResidentDecoder::releaseExtent(uint32_t extent) {
   if (extent || !allocated_) throw std::logic_error("invalid target extent");
+  model_.releaseKvHistory();
   allocated_ = false;
 }
 
@@ -640,7 +663,6 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
   model_.prepareImages(request, lane);
-  telemetry_.imageEncodes += request.images.size();
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
@@ -738,6 +760,27 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       workLanes.push_back({model_.length(lane), item.tokenCount, 0});
     }
     step->timing.work = prefillWork(workLanes, 0, 1);
+
+    for (const auto &item : items) {
+      const uint32_t lane = *sequences_.at(item.requestId)->lane;
+      const uint32_t images = model_.stagedImages(lane, item.logicalPosition + item.tokenCount);
+      for (uint32_t i = 0; i < images; ++i) {
+        auto began = std::make_shared<double>(0.0);
+        step->stages.push_back(Step::Stage{
+            .start =
+                [this, lane, began](metal::CommandCompletion stageCompletion) {
+                  *began = awakeMilliseconds();
+                  return model_.encodeImage(lane, std::move(stageCompletion));
+                },
+            .complete =
+                [this, lane, began, raw = step.get()](std::vector<ModelStepResult> &) {
+                  model_.finishImage(lane);
+                  ++telemetry_.imageEncodes;
+                  raw->timing.imageEncodeMilliseconds += awakeMilliseconds() - *began;
+                },
+        });
+      }
+    }
 
     auto enqueueStage = [&](std::vector<StageLane> lanesInStage, bool finalStage) {
       auto sharedLanes = std::make_shared<std::vector<StageLane>>(std::move(lanesInStage));
