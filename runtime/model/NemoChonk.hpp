@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/LatentExperts.h"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
@@ -8,6 +9,7 @@
 #include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -46,6 +48,13 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+struct NemoLayout final {
+  bool q8Trunk = false;
+  bool hasPredictor = true;
+  bool int8Activations = false;
+  bool mlxExperts = false;
+};
+
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
@@ -73,17 +82,23 @@ public:
   static constexpr uint32_t hiddenWidth = WIDE_WIDTH;
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
-  static constexpr uint32_t maximumLanes = 8;
+  // The shared engine's batch width (ExecutionLimits::maximumBatchWidth).
+  static constexpr uint32_t maximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t maxExternalProposals = 7;
+  // The most rows one lane's decode step runs: its token and its proposals.
+  static constexpr uint32_t maxDecodeRowsPerLane =
+      1u + std::max({predictionDepth, maxExternalProposals, SPLASH_DRAFT_PROPOSAL_TOKENS});
   static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
-  static bool trunkIsQ8(const std::filesystem::path &directory);
+  static NemoLayout weightLayout(const std::filesystem::path &directory);
+  // Resident MLX banks, including the embedded predictor only when loaded.
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
@@ -91,16 +106,17 @@ public:
   static void inspectDraft(const std::filesystem::path &configPath);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false);
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            bool int8Activations = false);
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
@@ -145,7 +161,8 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes();
+  static uint64_t pageBytes(NemoLayout layout = {});
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept;
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;
